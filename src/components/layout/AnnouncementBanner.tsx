@@ -26,8 +26,15 @@ export function AnnouncementBanner({ banner }: AnnouncementBannerProps) {
     return <div className={className}>{content}</div>;
   }
 
+  const isExternal = /^https?:\/\//.test(banner.href);
+
   return (
-    <Link href={banner.href} className={`${className} hover:brightness-105`}>
+    <Link
+      href={banner.href}
+      className={`${className} hover:brightness-105`}
+      target={isExternal ? "_blank" : undefined}
+      rel={isExternal ? "noopener noreferrer" : undefined}
+    >
       {content}
     </Link>
   );
