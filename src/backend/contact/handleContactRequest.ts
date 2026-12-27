@@ -1,75 +1,111 @@
-import { corsHeaders, jsonResponse } from "@/backend/http";
+import { jsonResponse } from "@/backend/http";
 import type { ContactRequest, Env } from "@/backend/types";
 import { sendDiscordMessage } from "@/backend/contact/discord";
+import { contactLimits } from "@/lib/contactLimits";
+
+const maxBodyBytes = 16_384;
 
 export async function handleContactRequest(request: Request, env: Env) {
-  if (request.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: corsHeaders });
-  }
-
   if (request.method !== "POST") {
     return jsonResponse({ error: "Method not allowed." }, 405);
   }
 
-  const body = await request.json().catch(() => null);
-  const validation = validateContactRequest(body);
-
-  if (!validation.ok) {
-    return jsonResponse({ error: validation.error }, 400);
+  const origin = request.headers.get("Origin");
+  if (origin && origin !== new URL(request.url).origin) {
+    return jsonResponse({ error: "Origin not allowed." }, 403);
   }
-
-  const missingSecrets = getMissingSecrets(env);
-  if (missingSecrets.length > 0) {
-    return jsonResponse({ error: `Contact form is missing configuration: ${missingSecrets.join(", ")}` }, 500);
+  if (request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    return jsonResponse({ error: "Expected a JSON request." }, 415);
   }
 
   try {
-    await sendDiscordMessage(validation.data, env.DISCORD_WEBHOOK_URL!, env.DISCORD_CONTACT_ROLE_ID);
-    // Disabled because we need to setup 2factor auth.
-    // await appendContactToSheet(validation.data, env);
+    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    const { success } = await env.CONTACT_RATE_LIMIT.limit({ key: ip });
+    if (!success) {
+      return Response.json({ error: "Too many submissions. Try again in a minute." }, {
+        status: 429,
+        headers: { "Retry-After": "60" }
+      });
+    }
 
+    const body = await readContactBody(request);
+    if (body === undefined) {
+      return jsonResponse({ error: "Request body is too large." }, 413);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResponse({ error: "Invalid request body." }, 400);
+    }
+
+    const data = body as Record<string, unknown>;
+    const contact = validateContact(data);
+    if (!contact) {
+      return jsonResponse({ error: "Enter a valid email and complete all fields within their length limits." }, 400);
+    }
+
+    if (env.TURNSTILE_SECRET_KEY) {
+      const token = data.turnstileToken;
+      if (typeof token !== "string" || !token || token.length > 2048 ||
+          !await verifyTurnstile(token, env.TURNSTILE_SECRET_KEY)) {
+        return jsonResponse({ error: "Complete the verification and try again." }, 400);
+      }
+    }
+
+    if (!env.DISCORD_WEBHOOK_URL) {
+      throw new Error("Discord webhook is missing.");
+    }
+
+    await sendDiscordMessage(contact, env.DISCORD_WEBHOOK_URL);
     return jsonResponse({ ok: true });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unable to send contact message.";
-    return jsonResponse({ error: message }, 500);
+  } catch {
+    return jsonResponse({ error: "Unable to send contact message. Please try again later." }, 502);
   }
 }
 
-function validateContactRequest(body: unknown): { ok: true; data: ContactRequest } | { ok: false; error: string } {
-  if (!body || typeof body !== "object") {
-    return { ok: false, error: "Invalid request body." };
+async function readContactBody(request: Request): Promise<unknown> {
+  if (Number(request.headers.get("Content-Length")) > maxBodyBytes) return undefined;
+  if (!request.body) return null;
+
+  const reader = request.body.getReader();
+  const bytes = new Uint8Array(maxBodyBytes);
+  let length = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (length + value.byteLength > maxBodyBytes) {
+        await reader.cancel();
+        return undefined;
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
   }
-
-  const data = body as Record<string, unknown>;
-  const name = String(data.name ?? "").trim();
-  const email = String(data.email ?? "").trim();
-  const message = String(data.message ?? "").trim();
-
-  if (!name || !email || !message) {
-    return { ok: false, error: "Name, email, and message are required." };
-  }
-
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return { ok: false, error: "Please provide a valid email address." };
-  }
-
-  if (name.length > 120 || email.length > 160 || message.length > 4000) {
-    return { ok: false, error: "One or more fields is too long." };
-  }
-
-  return { ok: true, data: { name, email, message } };
 }
 
-function getMissingSecrets(env: Env) {
-  return [
-    ["DISCORD_WEBHOOK_URL", env.DISCORD_WEBHOOK_URL]
-  ]
-    .filter(([, value]) => !value)
-    .map(([key]) => key);
+function validateContact(data: Record<string, unknown>): ContactRequest | null {
+  if (typeof data.name !== "string" || typeof data.email !== "string" || typeof data.message !== "string") return null;
+  const name = data.name.trim();
+  const email = data.email.trim();
+  const message = data.message.trim();
 
-  /*
-  ["GOOGLE_SERVICE_ACCOUNT_EMAIL", env.GOOGLE_SERVICE_ACCOUNT_EMAIL],
-  ["GOOGLE_PRIVATE_KEY", env.GOOGLE_PRIVATE_KEY],
-  ["GOOGLE_SHEET_ID", env.GOOGLE_SHEET_ID]
-  */
+  if (!name || !message || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  if (name.length > contactLimits.name || email.length > contactLimits.email ||
+      message.length > contactLimits.message) return null;
+  return { name, email, message };
+}
+
+async function verifyTurnstile(token: string, secret: string) {
+  const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    method: "POST",
+    body: new URLSearchParams({ secret, response: token })
+  });
+  if (!response.ok) throw new Error("Turnstile verification is unavailable.");
+  const result = await response.json() as { success?: boolean; action?: string };
+  return result.success === true && result.action === "contact";
 }

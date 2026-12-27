@@ -27,7 +27,6 @@ The contact form backend reads Worker secrets from Cloudflare. Add or update the
 
 ```bash
 npx wrangler secret put DISCORD_WEBHOOK_URL
-npx wrangler secret put DISCORD_CONTACT_ROLE_ID
 npx wrangler secret put GOOGLE_SERVICE_ACCOUNT_EMAIL
 npx wrangler secret put GOOGLE_PRIVATE_KEY
 npx wrangler secret put GOOGLE_SHEET_ID
@@ -38,3 +37,15 @@ To see which secrets exist without printing their values:
 ```bash
 npx wrangler secret list
 ```
+
+Contact submissions notify Discord role `1538970608388546641`. The Worker
+limits submissions to five requests per minute per IP at each Cloudflare
+location.
+
+To enable Turnstile, create a widget for the site's hostname. Set
+`NEXT_PUBLIC_TURNSTILE_SITE_KEY` in the Next.js build environment and set
+`TURNSTILE_SECRET_KEY` in the Worker environment. For local testing, set
+the public key in `.env.local` and the secret in `.dev.vars`. Build and
+deploy the static assets with the matching Worker secret. Until both keys
+are configured, keep both unset to use the rate-limited form without a
+challenge.

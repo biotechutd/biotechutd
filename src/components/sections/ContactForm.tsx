@@ -1,16 +1,43 @@
 "use client";
 
 import Image from "next/image";
-import { useState, type FormEvent } from "react";
+import Script from "next/script";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { NotebookCard } from "@/components/notebook/NotebookCard";
 import { Taped } from "@/components/notebook/Taped";
 import { Button } from "@/components/ui/Button";
+import { contactLimits } from "@/lib/contactLimits";
 
 type FormState = "idle" | "sending" | "success" | "error";
+const turnstileSiteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
+
+type Turnstile = {
+  render: (container: HTMLElement, options: { sitekey: string; action: string }) => string;
+  reset: (id: string) => void;
+  remove: (id: string) => void;
+};
+
+function getTurnstile() {
+  return (window as Window & { turnstile?: Turnstile }).turnstile;
+}
 
 export function ContactForm() {
   const [formState, setFormState] = useState<FormState>("idle");
   const [errorMessage, setErrorMessage] = useState("");
+  const [turnstileReady, setTurnstileReady] = useState(false);
+  const challenge = useRef<HTMLDivElement>(null);
+  const widgetId = useRef<string | null>(null);
+
+  useEffect(() => {
+    const turnstile = getTurnstile();
+    if (!turnstileReady || !turnstileSiteKey || !turnstile || !challenge.current) return;
+    const id = turnstile.render(challenge.current, { sitekey: turnstileSiteKey, action: "contact" });
+    widgetId.current = id;
+    return () => {
+      turnstile.remove(id);
+      widgetId.current = null;
+    };
+  }, [turnstileReady]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -22,8 +49,15 @@ export function ContactForm() {
     const payload = {
       name: String(formData.get("name") ?? ""),
       email: String(formData.get("email") ?? ""),
-      message: String(formData.get("message") ?? "")
+      message: String(formData.get("message") ?? ""),
+      turnstileToken: String(formData.get("cf-turnstile-response") ?? "")
     };
+
+    if (turnstileSiteKey && !payload.turnstileToken) {
+      setErrorMessage("Complete the verification and try again.");
+      setFormState("error");
+      return;
+    }
 
     try {
       const response = await fetch("/api/contact", {
@@ -44,6 +78,8 @@ export function ContactForm() {
     } catch {
       setErrorMessage("Something went wrong. Please try again.");
       setFormState("error");
+    } finally {
+      if (widgetId.current !== null) getTurnstile()?.reset(widgetId.current);
     }
   }
 
@@ -60,7 +96,7 @@ export function ContactForm() {
                 id="name"
                 name="name"
                 required
-                maxLength={120}
+                maxLength={contactLimits.name}
                 className="mt-2 min-h-11 w-full border-2 border-ink bg-white px-3 py-2 text-base font-semibold shadow-[3px_3px_0_var(--color-paper-shadow)] outline-none focus:ring-2 focus:ring-accent"
               />
             </div>
@@ -74,7 +110,7 @@ export function ContactForm() {
                 name="email"
                 type="email"
                 required
-                maxLength={160}
+                maxLength={contactLimits.email}
                 className="mt-2 min-h-11 w-full border-2 border-ink bg-white px-3 py-2 text-base font-semibold shadow-[3px_3px_0_var(--color-paper-shadow)] outline-none focus:ring-2 focus:ring-accent"
               />
             </div>
@@ -88,16 +124,29 @@ export function ContactForm() {
                 name="message"
                 required
                 rows={7}
-                maxLength={4000}
+                maxLength={contactLimits.message}
                 className="mt-2 w-full resize-y border-2 border-ink bg-white px-3 py-2 text-base font-semibold shadow-[3px_3px_0_var(--color-paper-shadow)] outline-none focus:ring-2 focus:ring-accent"
               />
             </div>
 
+            {turnstileSiteKey && (
+              <>
+                <Script
+                  src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
+                  onReady={() => setTurnstileReady(true)}
+                  onError={() => {
+                    setErrorMessage("Verification could not load. Refresh the page and try again.");
+                    setFormState("error");
+                  }}
+                />
+                <div ref={challenge} />
+              </>
+            )}
             <div className="flex flex-wrap items-center gap-4">
               <Button type="submit" className="-rotate-1" disabled={formState === "sending"}>
                 {formState === "sending" ? "Sending..." : "Send Message"}
               </Button>
-              {formState === "error" && <p className="font-bold text-club-coral">{errorMessage}</p>}
+              {formState === "error" && <p role="alert" className="font-bold text-club-coral">{errorMessage}</p>}
             </div>
           </form>
         </NotebookCard>

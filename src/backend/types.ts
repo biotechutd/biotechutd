@@ -1,7 +1,8 @@
 export type Env = {
   ASSETS: Fetcher;
   DISCORD_WEBHOOK_URL?: string;
-  DISCORD_CONTACT_ROLE_ID?: string;
+  CONTACT_RATE_LIMIT: RateLimit;
+  TURNSTILE_SECRET_KEY?: string;
   GOOGLE_SERVICE_ACCOUNT_EMAIL?: string;
   GOOGLE_PRIVATE_KEY?: string;
   GOOGLE_SHEET_ID?: string;
